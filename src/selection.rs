@@ -8,6 +8,7 @@ pub enum ClipboardSelection {
 
 impl ClipboardSelection {
     pub const ALL: [Self; 2] = [Self::Clipboard, Self::Primary];
+    pub const COUNT: usize = Self::ALL.len();
 
     pub fn spice_id(self) -> u8 {
         match self {

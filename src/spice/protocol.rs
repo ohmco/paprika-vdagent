@@ -81,7 +81,7 @@ pub(super) struct TransportState {
     pub(super) clipboard_by_demand: bool,
     pub(super) clipboard_selection: bool,
     pub(super) clipboard_grab_serial: bool,
-    pub(super) serial_counter: u32,
+    pub(super) grab_serials: [u32; ClipboardSelection::COUNT],
 }
 
 pub(super) fn parse_capabilities(data: &[u8]) -> Result<Vec<u32>> {
@@ -100,7 +100,7 @@ pub(super) fn parse_clipboard_grab(
     state: &Arc<Mutex<TransportState>>,
     data: &[u8],
 ) -> Result<(u8, Option<u32>, Vec<u32>)> {
-    let guard = state.lock().map_err(|_| anyhow!("state mutex poisoned"))?;
+    let mut guard = state.lock().map_err(|_| anyhow!("state mutex poisoned"))?;
     let mut offset = 0usize;
     let mut selection = ClipboardSelection::Clipboard.spice_id();
     let mut serial = None;
@@ -118,19 +118,26 @@ pub(super) fn parse_clipboard_grab(
             bail!("clipboard GRAB missing serial field");
         }
         let value = le_u32(&data[offset..offset + 4]);
-        if value < guard.serial_counter {
-            debug!(
-                "discarding stale host clipboard GRAB serial {} < {}",
-                value, guard.serial_counter
-            );
-            return Ok((selection, Some(value), Vec::new()));
-        }
-        serial = Some(value);
-        drop(guard);
-
-        let mut guard = state.lock().map_err(|_| anyhow!("state mutex poisoned"))?;
-        guard.serial_counter = value;
         offset += 4;
+        serial = Some(value);
+
+        if let Some(sel) = ClipboardSelection::from_spice_id(selection) {
+            let idx = sel.spice_id() as usize;
+            let expected = guard.grab_serials[idx];
+            if value == expected {
+                // In-sync host grab: accept and advance in lockstep with the client.
+                guard.grab_serials[idx] = expected.wrapping_add(1);
+            } else if value == expected.wrapping_sub(1) {
+                // Race: our own outbound grab crossed this one on the wire. The client
+                // discards ours and keeps its grab, so honor it here without advancing.
+                debug!("host clipboard GRAB serial {value} wins race (expected {expected})");
+            } else {
+                debug!(
+                    "discarding out-of-range host clipboard GRAB serial {value} (expected {expected})"
+                );
+                return Ok((selection, Some(value), Vec::new()));
+            }
+        }
     }
 
     let types_bytes = &data[offset..];
@@ -294,14 +301,14 @@ mod tests {
     fn state_with(
         selection: bool,
         serial: bool,
-        serial_counter: u32,
+        grab_serials: [u32; ClipboardSelection::COUNT],
     ) -> Arc<Mutex<TransportState>> {
         Arc::new(Mutex::new(TransportState {
             peer_caps: Vec::new(),
             clipboard_by_demand: true,
             clipboard_selection: selection,
             clipboard_grab_serial: serial,
-            serial_counter,
+            grab_serials,
         }))
     }
 
@@ -317,25 +324,8 @@ mod tests {
     }
 
     #[test]
-    fn clipboard_grab_parses_clipboard_selection_and_serial() {
-        let state = state_with(true, true, 4);
-        let mut payload = Vec::new();
-        payload.extend_from_slice(&selection_prefix(ClipboardSelection::Clipboard));
-        payload.extend_from_slice(&9u32.to_le_bytes());
-        payload.extend_from_slice(&VD_AGENT_CLIPBOARD_UTF8_TEXT.to_le_bytes());
-
-        let (selection, serial, types) =
-            parse_clipboard_grab(&state, &payload).expect("clipboard grab should parse");
-
-        assert_eq!(selection, ClipboardSelection::Clipboard.spice_id());
-        assert_eq!(serial, Some(9));
-        assert_eq!(types, vec![VD_AGENT_CLIPBOARD_UTF8_TEXT]);
-        assert_eq!(state.lock().unwrap().serial_counter, 9);
-    }
-
-    #[test]
     fn clipboard_grab_parses_primary_selection() {
-        let state = state_with(true, false, 0);
+        let state = state_with(true, false, [0, 0]);
         let mut payload = Vec::new();
         payload.extend_from_slice(&selection_prefix(ClipboardSelection::Primary));
         payload.extend_from_slice(&VD_AGENT_CLIPBOARD_UTF8_TEXT.to_le_bytes());
@@ -349,20 +339,115 @@ mod tests {
     }
 
     #[test]
-    fn stale_clipboard_grab_serial_is_discarded() {
-        let state = state_with(true, true, 10);
+    fn host_grab_in_sync_serial_is_accepted_and_advances() {
+        let state = state_with(true, true, [9, 0]);
         let mut payload = Vec::new();
         payload.extend_from_slice(&selection_prefix(ClipboardSelection::Clipboard));
-        payload.extend_from_slice(&3u32.to_le_bytes());
+        payload.extend_from_slice(&9u32.to_le_bytes());
         payload.extend_from_slice(&VD_AGENT_CLIPBOARD_UTF8_TEXT.to_le_bytes());
 
         let (selection, serial, types) =
             parse_clipboard_grab(&state, &payload).expect("clipboard grab should parse");
 
         assert_eq!(selection, ClipboardSelection::Clipboard.spice_id());
+        assert_eq!(serial, Some(9));
+        assert_eq!(types, vec![VD_AGENT_CLIPBOARD_UTF8_TEXT]);
+        let guard = state.lock().unwrap();
+        assert_eq!(guard.grab_serials[0], 10); // advanced
+        assert_eq!(guard.grab_serials[1], 0); // primary untouched
+    }
+
+    #[test]
+    fn host_grab_racing_serial_is_accepted_without_advancing() {
+        // Counter is 10 as if we just sent our own grab with serial 9.
+        let state = state_with(true, true, [10, 0]);
+        let mut payload = Vec::new();
+        payload.extend_from_slice(&selection_prefix(ClipboardSelection::Clipboard));
+        payload.extend_from_slice(&9u32.to_le_bytes()); // == counter - 1
+        payload.extend_from_slice(&VD_AGENT_CLIPBOARD_UTF8_TEXT.to_le_bytes());
+
+        let (_selection, serial, types) =
+            parse_clipboard_grab(&state, &payload).expect("clipboard grab should parse");
+
+        assert_eq!(serial, Some(9));
+        assert_eq!(types, vec![VD_AGENT_CLIPBOARD_UTF8_TEXT]); // honored
+        assert_eq!(state.lock().unwrap().grab_serials[0], 10); // unchanged
+    }
+
+    #[test]
+    fn host_grab_out_of_range_serial_is_discarded() {
+        let state = state_with(true, true, [10, 0]);
+        let mut payload = Vec::new();
+        payload.extend_from_slice(&selection_prefix(ClipboardSelection::Clipboard));
+        payload.extend_from_slice(&3u32.to_le_bytes());
+        payload.extend_from_slice(&VD_AGENT_CLIPBOARD_UTF8_TEXT.to_le_bytes());
+
+        let (_selection, serial, types) =
+            parse_clipboard_grab(&state, &payload).expect("clipboard grab should parse");
+
         assert_eq!(serial, Some(3));
-        assert!(types.is_empty());
-        assert_eq!(state.lock().unwrap().serial_counter, 10);
+        assert!(types.is_empty()); // discarded
+        assert_eq!(state.lock().unwrap().grab_serials[0], 10); // unchanged
+    }
+
+    #[test]
+    fn host_grab_serial_is_tracked_per_selection() {
+        let state = state_with(true, true, [5, 5]);
+
+        let mut clip = Vec::new();
+        clip.extend_from_slice(&selection_prefix(ClipboardSelection::Clipboard));
+        clip.extend_from_slice(&5u32.to_le_bytes());
+        clip.extend_from_slice(&VD_AGENT_CLIPBOARD_UTF8_TEXT.to_le_bytes());
+        parse_clipboard_grab(&state, &clip).expect("clipboard grab should parse");
+
+        {
+            let guard = state.lock().unwrap();
+            assert_eq!(guard.grab_serials[0], 6); // clipboard advanced
+            assert_eq!(guard.grab_serials[1], 5); // primary untouched
+        }
+
+        let mut prim = Vec::new();
+        prim.extend_from_slice(&selection_prefix(ClipboardSelection::Primary));
+        prim.extend_from_slice(&5u32.to_le_bytes());
+        prim.extend_from_slice(&VD_AGENT_CLIPBOARD_UTF8_TEXT.to_le_bytes());
+        parse_clipboard_grab(&state, &prim).expect("clipboard grab should parse");
+
+        let guard = state.lock().unwrap();
+        assert_eq!(guard.grab_serials[0], 6);
+        assert_eq!(guard.grab_serials[1], 6); // primary advanced independently
+    }
+
+    #[test]
+    fn host_grab_racing_serial_wraps_at_zero() {
+        let state = state_with(true, true, [0, 0]);
+        let mut payload = Vec::new();
+        payload.extend_from_slice(&selection_prefix(ClipboardSelection::Clipboard));
+        payload.extend_from_slice(&u32::MAX.to_le_bytes()); // == 0u32.wrapping_sub(1)
+        payload.extend_from_slice(&VD_AGENT_CLIPBOARD_UTF8_TEXT.to_le_bytes());
+
+        let (_selection, _serial, types) =
+            parse_clipboard_grab(&state, &payload).expect("clipboard grab should parse");
+
+        assert_eq!(types, vec![VD_AGENT_CLIPBOARD_UTF8_TEXT]); // race branch honored
+        assert_eq!(state.lock().unwrap().grab_serials[0], 0); // unchanged
+    }
+
+    #[test]
+    fn host_grab_unsupported_selection_consumes_serial_without_touching_counters() {
+        let state = state_with(true, true, [7, 7]);
+        let mut payload = Vec::new();
+        // Unsupported wire selection id (2 = secondary); from_spice_id -> None.
+        payload.extend_from_slice(&[2u8, 0, 0, 0]);
+        payload.extend_from_slice(&3u32.to_le_bytes());
+        payload.extend_from_slice(&VD_AGENT_CLIPBOARD_UTF8_TEXT.to_le_bytes());
+
+        let (selection, serial, types) =
+            parse_clipboard_grab(&state, &payload).expect("clipboard grab should parse");
+
+        assert_eq!(selection, 2); // unsupported id passed through unchanged
+        assert_eq!(serial, Some(3)); // serial field still consumed
+        assert_eq!(types, vec![VD_AGENT_CLIPBOARD_UTF8_TEXT]); // parse keeps types; caller drops
+        assert_eq!(state.lock().unwrap().grab_serials, [7, 7]); // no counter touched
     }
 
     #[test]

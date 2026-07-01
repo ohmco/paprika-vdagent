@@ -93,8 +93,9 @@ impl SpiceTransport {
                 return Ok(false);
             }
 
-            let serial = state.serial_counter;
-            state.serial_counter = state.serial_counter.wrapping_add(1);
+            let idx = selection.spice_id() as usize;
+            let serial = state.grab_serials[idx];
+            state.grab_serials[idx] = state.grab_serials[idx].wrapping_add(1);
             (
                 state.clipboard_selection,
                 state.clipboard_grab_serial,
@@ -287,7 +288,9 @@ fn reader_loop(
                         has_capability(&caps, VD_AGENT_CAP_CLIPBOARD_SELECTION);
                     guard.clipboard_grab_serial =
                         has_capability(&caps, VD_AGENT_CAP_CLIPBOARD_GRAB_SERIAL);
-                    guard.serial_counter = 0;
+                    if le_u32(&data[0..4]) != 0 {
+                        guard.grab_serials = [0; ClipboardSelection::COUNT];
+                    }
 
                     debug!(
                         "peer capabilities: clipboard_by_demand={} selection={} grab_serial={}",
